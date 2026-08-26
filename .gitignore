@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Experiment outputs and checkpoints
+outputs/
+*.npz
+*.pt
+*.pth
+
+# Editor / OS
+.idea/
+.vscode/
+Thumbs.db

@@ -1,0 +1,10 @@
+# Dependency versions used to produce the results in this repository.
+# PyTorch is installed separately following the instructions at
+# https://pytorch.org/get-started/locally/ (a CUDA build was used).
+matplotlib==3.7.5
+numpy==1.26.4
+pandas==2.1.4
+PyWavelets==1.8.0
+scikit-learn==1.9.0
+scipy==1.16.0
+tqdm==4.67.1
