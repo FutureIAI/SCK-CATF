@@ -19,7 +19,7 @@ This repository contains the companion code for the manuscript **"SCK-CATF"**, w
 - **CATF (Causal Asymmetric Trend Filtering)**: a causal first-order trend filter that only uses past information. It smooths step-to-step jitter of the predicted trajectory through a physical time constant (270 s by default), with the recursive form
 
 $$
-\text{output}_t = \text{raw}_t + \beta * (\text{catf\_state}_t - \text{raw}_t)
+\text{output}_t = \text{raw}_t + \beta * (\text{catf state}_t - \text{raw}_t)
 $$
 
 where $\beta$ is the residual blending coefficient, selected exclusively by validation screening on training bearings.
