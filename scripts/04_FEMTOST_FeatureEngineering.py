@@ -33,9 +33,12 @@ DEFAULT_PLOTS = os.path.join("outputs", "femto_st", "denoised_plots")
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-path", default=DEFAULT_RAW)
-    parser.add_argument("--features-dir", default=DEFAULT_FEATURES)
-    parser.add_argument("--plot-dir", default=DEFAULT_PLOTS)
-    parser.add_argument("--denoising-mode", choices=("wavelet", "none"), default="wavelet")
+    parser.add_argument("--features-dir", default=None)
+    parser.add_argument("--plot-dir", default=None)
+    parser.add_argument(
+        "--denoising-mode", choices=("wavelet", "causal_wavelet", "none"),
+        default="wavelet",
+    )
     parser.add_argument("--skip-plots", action="store_true")
     parser.add_argument(
         "--bearings", default="all",
@@ -78,8 +81,24 @@ def write_manifest(path: str, rows: list[dict]) -> None:
 def main():
     args = build_parser().parse_args()
     data_path = os.path.abspath(args.data_path)
-    features_dir = os.path.abspath(args.features_dir)
-    plot_dir = os.path.abspath(args.plot_dir)
+    features_dir = os.path.abspath(
+        args.features_dir or (
+            os.path.join("outputs", "femto_st", "bearing_features_causal")
+            if args.denoising_mode == "none"
+            else os.path.join("outputs", "femto_st", "bearing_features_causal_wavelet")
+            if args.denoising_mode == "causal_wavelet"
+            else DEFAULT_FEATURES
+        )
+    )
+    plot_dir = os.path.abspath(
+        args.plot_dir or (
+            os.path.join("outputs", "femto_st", "raw_feature_plots")
+            if args.denoising_mode == "none"
+            else os.path.join("outputs", "femto_st", "causal_wavelet_plots")
+            if args.denoising_mode == "causal_wavelet"
+            else DEFAULT_PLOTS
+        )
+    )
     if not os.path.isfile(data_path):
         raise FileNotFoundError(data_path)
     archive = np.load(data_path, allow_pickle=True)

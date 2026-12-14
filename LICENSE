@@ -2,9 +2,10 @@ Copyright (c) 2026 The Authors. All Rights Reserved.
 
 NO LICENSE IS GRANTED.
 
-This repository contains the companion code for the manuscript "SCK-CATF",
-which is currently under review and not yet published. The code is released
-solely for peer review and academic reference.
+This repository contains the companion code for the manuscript "Rate-Aware
+Trend-Koopman Dynamics for Rolling Bearing Remaining Useful Life Prediction"
+(RATK), which is currently under review and not yet published. The code is
+released solely for peer review and academic reference.
 
 All rights, including copyright, patent rights, and any other intellectual
 property rights in the methods and software contained in this repository,

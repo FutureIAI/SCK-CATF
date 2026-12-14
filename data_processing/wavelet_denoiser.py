@@ -101,6 +101,38 @@ class WaveletPacketDenoiser:
 
         return denoised
 
+    def denoise_single_trend_causal(self, trend):
+        """Denoise each point using only the prefix ending at that point."""
+        trend = np.asarray(trend, dtype=np.float64).reshape(-1)
+        denoised = np.empty_like(trend)
+        min_len = pywt.Wavelet(self.wavelet).dec_len ** self.level
+        for index in range(trend.size):
+            prefix = trend[: index + 1]
+            if np.std(prefix) < 1e-12 or prefix.size < min_len:
+                denoised[index] = prefix[-1]
+                continue
+            try:
+                denoised[index] = self.denoise_single_trend(prefix)[-1]
+            except Exception:
+                denoised[index] = prefix[-1]
+        return denoised
+
+    def denoise_feature_trends_causal(self, feature_matrix, feature_names=None,
+                                      bearing_name=''):
+        """Apply prefix-only wavelet packet denoising to every feature trend."""
+        feature_matrix = np.asarray(feature_matrix, dtype=np.float64)
+        n_samples, n_features = feature_matrix.shape
+        denoised_matrix = np.empty_like(feature_matrix)
+        desc = (f"Causal wavelet denoising {bearing_name}"
+                if bearing_name else "Causal wavelet denoising")
+        print(f"  Denoising {n_features} feature trends causally "
+              f"(wavelet={self.wavelet}, level={self.level})")
+        for feature_index in tqdm(range(n_features), desc=desc):
+            denoised_matrix[:, feature_index] = self.denoise_single_trend_causal(
+                feature_matrix[:, feature_index]
+            )
+        return denoised_matrix
+
     def denoise_feature_trends(self, feature_matrix, feature_names=None,
                                bearing_name=''):
         """

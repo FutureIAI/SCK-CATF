@@ -1,42 +1,23 @@
-"""Model factory: create model instances from a model-type string.
+"""Model factory for the final RATK backbone.
 
-Paper model chain only:
-  - koopman / deep_koopman: plain deep Koopman autoencoder (Base Koopman)
-  - semigroup_consistent_koopman: semigroup-consistent Koopman model (SCK)
-  - conditioned_semigroup_koopman / semigroup_koopman_catf:
-    conditioned semigroup-consistent Koopman + CATF full model (SCK-CATF)
-
-The legacy registry key ``step_consistent_koopman`` remains as an alias of
-``semigroup_consistent_koopman`` for historical configs and manifests.
-
+Only the contractive Koopman backbone used by RATK is registered.  The RATK
+trend module and joint model are defined in ``models/ratk.py``.
 """
-from .deep_koopman import DeepKoopmanRULModel
-from .semigroup_consistent_koopman import SemigroupConsistentKoopmanRULModel
-from .conditioned_semigroup_koopman import (
-    ConditionedSemigroupKoopmanRULModel,
-)
+
+from .ratk import ContractiveKoopmanBackbone
 
 
 class ModelFactory:
     @staticmethod
     def create_model(model_type, configs):
-        models = {
-            "koopman": DeepKoopmanRULModel,
-            "deep_koopman": DeepKoopmanRULModel,
-            "semigroup_consistent_koopman": SemigroupConsistentKoopmanRULModel,
-            # Legacy alias for historical configs and saved manifests.
-            "step_consistent_koopman": SemigroupConsistentKoopmanRULModel,
-            "conditioned_semigroup_koopman": (
-                ConditionedSemigroupKoopmanRULModel
-            ),
-            "semigroup_koopman_catf": ConditionedSemigroupKoopmanRULModel,
-        }
-
-        if model_type not in models:
+        if model_type not in {"ratk_backbone", "ssck"}:
             raise ValueError(
                 f"Unknown model type: {model_type}. "
-                f"Available: {list(models.keys())}"
+                "Only the RATK contractive Koopman backbone is available."
             )
-
-        model = models[model_type](configs)
+        model = ContractiveKoopmanBackbone(configs)
+        print(
+            f"Created RATK backbone with "
+            f"{sum(p.numel() for p in model.parameters())} parameters"
+        )
         return model

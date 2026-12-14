@@ -14,10 +14,23 @@ import os
 import random
 from datetime import datetime
 
-from configs import EXCLUDED_BEARINGS, ModelConfig, ExperimentConfig
+from configs import (
+    EXCLUDED_BEARINGS,
+    ModelConfig,
+    ExperimentConfig,
+    infer_condition_from_bearing,
+    infer_femto_st_group,
+    XJTU_CONDITION_BEARINGS,
+    FEMTO_ST_GROUPS,
+)
 from models import ModelFactory
 from trainers import ModelTrainer
-from data_processing import DataPipeline
+from data_processing import (
+    DataPipeline,
+    FEATURE_NAMES,
+    TIME_FEATURE_NAMES,
+    FREQ_FEATURE_NAMES,
+)
 from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
 
 
@@ -88,10 +101,23 @@ class ExperimentRunner:
             )
 
     @staticmethod
+    def _save_checkpoint_normalization_state(model_path, normalization_state):
+        """Associate a fitted optimization-window scaler with its checkpoint."""
+        if normalization_state is None:
+            return None
+        if not model_path:
+            raise ValueError("Cannot save normalization state without a model checkpoint")
+        return DataPipeline.save_normalization_state(
+            normalization_state, model_path
+        )
+
+    @staticmethod
     def _normalize_one_bearing(features, config):
         mode = (getattr(config, "normalization_mode", "per_bearing") or "per_bearing").lower()
         if mode in {"per_bearing", "independent"}:
             return DataPipeline.normalize_feature_array(features)
+        if mode == "online_expanding":
+            return DataPipeline.normalize_feature_array_online_expanding(features)
         if mode in {"causal_prefix", "prefix_causal", "online_prefix"}:
             prefix_count = int(
                 getattr(config, "causal_normalization_prefix_count", 5)
@@ -142,6 +168,27 @@ class ExperimentRunner:
         config = configs[0]
         if any(item.train_bearings != config.train_bearings for item in configs):
             raise ValueError("Shared training requires identical train_bearings")
+        data_protocol_signature = (
+            os.path.abspath(os.fspath(config.features_dir)),
+            str(getattr(config, "normalization_mode", "per_bearing")).lower(),
+            getattr(config, "required_denoising_mode", None),
+            getattr(config, "channel_selection", "both"),
+            getattr(config, "feature_group", "full"),
+        )
+        if any(
+            (
+                os.path.abspath(os.fspath(item.features_dir)),
+                str(getattr(item, "normalization_mode", "per_bearing")).lower(),
+                getattr(item, "required_denoising_mode", None),
+                getattr(item, "channel_selection", "both"),
+                getattr(item, "feature_group", "full"),
+            )
+            != data_protocol_signature
+            for item in configs
+        ):
+            raise ValueError(
+                "Shared training requires identical preprocessing and normalization"
+            )
         validation_signature = (
             self._validation_mode(config),
             tuple(getattr(config, "validation_bearings", []) or []),
@@ -211,6 +258,21 @@ class ExperimentRunner:
         y_train = np.hstack(train_labels_list)
         y_validation = np.hstack(validation_labels_list)
         train_group_ids = np.hstack(train_group_ids_list)
+        train_conditions = None
+        if (
+            bool(getattr(config, "condition_context", False))
+            or bool(getattr(config, "condition_balanced", False))
+            or bool(getattr(config, "condition_mixup", False))
+        ):
+            train_conditions = np.vstack([
+                np.tile(
+                    self._condition_vector(bearing, config),
+                    (len(features), 1),
+                )
+                for bearing, features in zip(
+                    split["train_bearings"], train_features_list
+                )
+            ])
         (
             X_train,
             X_validation,
@@ -220,26 +282,85 @@ class ExperimentRunner:
         ) = self._format_shared_model_inputs(
             X_train, X_validation, channel_names, config
         )
-        # CATF is a whole-trajectory postprocessor. Calibrating it on short,
-        # disjoint validation blocks creates an anchor/gain mismatch with
-        # final run-to-failure inference. Keep readout selection on held-out
-        # validation windows, but provide the complete learning trajectories
-        # (never test bearings) for the one-dimensional CATF calibration.
-        postprocessor_features_list = [
-            self._format_test_inputs(features, input_format, config)
-            for features in source_features_list
-        ]
-        X_postprocessor = np.vstack(postprocessor_features_list)
-        y_postprocessor = np.hstack(source_labels_list)
-
-        sample_weights = None
-        if getattr(config, "condition_balanced_sampling", False):
-            sample_weights = self._make_condition_bearing_balanced_weights(
-                train_group_ids, split["train_bearings"], y_train, config
+        noise_std = float(getattr(config, "train_noise_std", 0.0) or 0.0)
+        if noise_std > 0.0:
+            noise_rng = np.random.default_rng(config.seed + 7919)
+            noisy = X_train + noise_rng.normal(
+                0.0, noise_std, size=X_train.shape
+            ).astype(X_train.dtype)
+            X_train = np.concatenate((X_train, noisy), axis=0)
+            y_train = np.concatenate((y_train, y_train), axis=0)
+            train_group_ids = np.concatenate(
+                (train_group_ids, train_group_ids), axis=0
             )
-        elif config.balanced_sampling:
+            if train_conditions is not None:
+                train_conditions = np.concatenate(
+                    (train_conditions, train_conditions), axis=0
+                )
+            print(f"  Train noise augmentation: std={noise_std}, doubled data")
+        if bool(getattr(config, "condition_mixup", False)):
+            if train_conditions is None:
+                raise ValueError("condition_mixup requires condition metadata")
+            alpha = float(getattr(config, "condition_mixup_alpha", 0.4))
+            ratio = float(getattr(config, "condition_mixup_ratio", 0.5))
+            cond_ids = np.argmax(train_conditions, axis=1)
+            rng = np.random.default_rng(config.seed + 104729)
+            mixed_x, mixed_y = [], []
+            for a in range(train_conditions.shape[1]):
+                for b in range(a + 1, train_conditions.shape[1]):
+                    ia = np.flatnonzero(cond_ids == a)
+                    ib = np.flatnonzero(cond_ids == b)
+                    n = int(min(len(ia), len(ib)) * ratio)
+                    if n <= 0:
+                        continue
+                    xa = X_train[rng.choice(ia, n, replace=True)]
+                    xb = X_train[rng.choice(ib, n, replace=True)]
+                    lam = rng.beta(alpha, alpha, size=(n, 1, 1)).astype(X_train.dtype)
+                    mixed_x.append(lam * xa + (1.0 - lam) * xb)
+                    mixed_y.append(lam.reshape(n) * y_train[rng.choice(ia, n, replace=True)] + (1.0 - lam.reshape(n)) * y_train[rng.choice(ib, n, replace=True)])
+            if mixed_x:
+                extra_x = np.concatenate(mixed_x, axis=0)
+                extra_y = np.concatenate(mixed_y, axis=0)
+                X_train = np.concatenate((X_train, extra_x), axis=0)
+                y_train = np.concatenate((y_train, extra_y), axis=0)
+                next_group = int(train_group_ids.max()) + 1
+                train_group_ids = np.concatenate(
+                    (train_group_ids, np.full(len(extra_y), next_group, dtype=train_group_ids.dtype))
+                )
+                print(f"  Condition mixup: added {len(extra_y)} samples")
+                # Mixed windows have no single condition; do not append the
+                # pre-mixup condition matrix to the auxiliary context.
+                train_conditions = None
+        sample_weights = None
+        if config.balanced_sampling:
             sample_weights = self._make_balanced_sample_weights(
                 train_group_ids, y_train, config
+            )
+        if bool(getattr(config, "condition_balanced", False)):
+            if train_conditions is None:
+                raise ValueError("condition_balanced requires condition metadata")
+            condition_ids = np.argmax(train_conditions, axis=1)
+            counts = np.bincount(condition_ids, minlength=train_conditions.shape[1])
+            per_window = 1.0 / (
+                train_conditions.shape[1] * counts[condition_ids]
+            )
+            per_window = per_window / np.mean(per_window)
+            if sample_weights is None:
+                sample_weights = per_window.astype(np.float64)
+            else:
+                sample_weights = (
+                    np.asarray(sample_weights, dtype=np.float64) * per_window
+                )
+            print(
+                "  Condition-balanced sampling: counts="
+                f"{counts.tolist()}"
+            )
+        auxiliary_extra = np.asarray(
+            self._bearing_label_declines(source_labels_list, train_group_ids)
+        ).reshape(-1, 1)
+        if train_conditions is not None:
+            auxiliary_extra = np.concatenate(
+                (auxiliary_extra, train_conditions), axis=1
             )
         train_loader, validation_loader, _ = DataPipeline.create_dataloaders(
             X_train, y_train, X_validation, y_validation,
@@ -248,6 +369,7 @@ class ExperimentRunner:
             sampling_generator=self._make_torch_generator(
                 config.seed, "train_sampling"
             ),
+            train_extra=auxiliary_extra,
         )
         if str(getattr(config, "validation_aggregation", "sample")).lower() == "macro_bearing":
             validation_loader = self._macro_validation_loader(
@@ -267,110 +389,79 @@ class ExperimentRunner:
         )
         for key, value in getattr(config, "model_kwargs", {}).items():
             setattr(model_config, key, value)
+        model_config.ck_seed = int(getattr(config, "seed", 0) or 0)
         learning_rate = (
             config.learning_rate if config.learning_rate is not None
             else getattr(model_config, "learning_rate", 5e-5)
         )
         model_seed = self._seed_random_stream(
-            config.seed, "model_initialization"
+            getattr(config, "model_init_seed", None) or config.seed,
+            "model_initialization",
         )
         model = ModelFactory.create_model(config.model_type, model_config)
+        if hasattr(model, "initialize_from_training_data"):
+            model.initialize_from_training_data(X_train, y_train)
         total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
         print(
             f"\n[Shared training] {model.get_model_name()}, parameters={total_params:,}, "
             f"train={X_train.shape}, validation={X_validation.shape}"
         )
-        pretrained_checkpoint = getattr(
-            config, "pretrained_checkpoint", None
-        )
-        if pretrained_checkpoint:
-            pretrained_checkpoint = os.path.normpath(pretrained_checkpoint)
-            if not os.path.isfile(pretrained_checkpoint):
-                raise FileNotFoundError(pretrained_checkpoint)
-            checkpoint = torch.load(
-                pretrained_checkpoint,
-                map_location=self.device,
-                weights_only=False,
-            )
-            model.load_state_dict(
-                checkpoint["model_state_dict"], strict=True
-            )
-            best_model = model.to(self.device)
-            min_validation_mse = float(
-                checkpoint.get("min_validation_loss", float("nan"))
-            )
-            model_path = pretrained_checkpoint
-            print(
-                "[Shared training] Reusing exact checkpoint for "
-                "recalibration/inference: "
-                f"{pretrained_checkpoint}"
-            )
+        # Primary RUL regression objective; Koopman-specific auxiliary
+        # terms are added by ModelTrainer.
+        loss_type = str(getattr(config, "loss_type", "mse")).lower()
+        if loss_type == "huber":
+            loss_function = nn.HuberLoss(delta=1.0)
+        elif loss_type in {"smoothl1", "smooth_l1"}:
+            loss_function = nn.SmoothL1Loss(beta=1.0)
         else:
-            # Primary RUL regression objective; Koopman-specific auxiliary
-            # terms are added by ModelTrainer.
             loss_function = nn.MSELoss()
-            optimizer = self._build_optimizer(
-                model, learning_rate, config.weight_decay
+        optimizer = self._build_optimizer(
+            model, learning_rate, config.weight_decay
+        )
+        fixed_epoch_refit = (
+            self._validation_mode(config) == "full_training_fixed_epoch"
+        )
+        select_last_checkpoint = (
+            fixed_epoch_refit
+            or bool(getattr(model, "select_last_epoch", False))
+        )
+        scheduler = None if fixed_epoch_refit else (
+            torch.optim.lr_scheduler.ReduceLROnPlateau(
+                optimizer, mode="min", factor=config.scheduler_factor,
+                patience=config.scheduler_patience, min_lr=1e-6,
             )
-            fixed_epoch_refit = (
-                self._validation_mode(config) == "full_training_fixed_epoch"
-            )
-            scheduler = None if fixed_epoch_refit else (
-                torch.optim.lr_scheduler.ReduceLROnPlateau(
-                    optimizer, mode="min", factor=config.scheduler_factor,
-                    patience=config.scheduler_patience, min_lr=1e-6,
-                )
-            )
-            shared_dir = os.path.join(
-                self.output_root, "prediction_results",
-                f"{config.model_type}_shared_training_{timestamp}",
-            )
-            trainer = ModelTrainer(
-                model, self.device, save_prefix=config.model_type,
-                save_dir=os.path.join(shared_dir, "model"),
-            )
-            training_seed = self._seed_random_stream(config.seed, "training")
-            print(
-                "[Shared training] Reproducibility streams: "
-                f"model={model_seed}, training={training_seed}"
-            )
-            best_model, min_validation_mse, model_path = trainer.train(
-                config.epochs, loss_function, optimizer, train_loader,
-                validation_loader, scheduler, saveModel=True,
-                use_early_stopping=config.early_stopping,
-                early_stopping_patience=config.early_stopping_patience,
-                selection_name=(
-                    "fixed_refit" if fixed_epoch_refit else "validation"
-                ),
-                select_last_epoch=fixed_epoch_refit,
-            )
-
-        if hasattr(best_model, "calibrate_temporal_postprocessor"):
-            calibration = best_model.calibrate_temporal_postprocessor(
-                X_validation,
-                y_validation,
-                [len(labels) for labels in validation_labels_list],
-                batch_size=config.batch_size,
-                postprocessor_features=X_postprocessor,
-                postprocessor_labels=y_postprocessor,
-                postprocessor_trajectory_lengths=[
-                    len(labels) for labels in source_labels_list
-                ],
-            )
-            if calibration is not None:
-                print(
-                    "[Shared training] Validation-selected postprocessor: "
-                    f"scale={calibration['temporal_correction_scale']:.2f}, "
-                    f"CATF gain={calibration['catf_decrease_gain']:.2f}, "
-                    f"selective alpha={calibration.get('selective_fusion_alpha')}, "
-                    f"raw gate MSE="
-                    f"{calibration.get('selective_raw_reference_macro_MSE', float('nan')):.6f}"
-                    f"->{calibration.get('selective_raw_selected_macro_MSE', float('nan')):.6f}, "
-                    f"gate bearing fraction="
-                    f"{calibration.get('selective_raw_improved_bearing_fraction', float('nan')):.2f}, "
-                    f"dual alpha={calibration.get('dual_fusion_alpha')}, "
-                    f"macro MSE={calibration['validation_macro_MSE']:.6f}"
-                )
+        )
+        shared_dir = os.path.join(
+            self.output_root, "prediction_results",
+            f"{config.model_type}_shared_training_{timestamp}",
+        )
+        trainer = ModelTrainer(
+            model, self.device, save_prefix=config.model_type,
+            save_dir=os.path.join(shared_dir, "model"),
+        )
+        training_seed = self._seed_random_stream(config.seed, "training")
+        print(
+            "[Shared training] Reproducibility streams: "
+            f"model={model_seed}, training={training_seed}"
+        )
+        best_model, min_validation_mse, model_path = trainer.train(
+            config.epochs, loss_function, optimizer, train_loader,
+            validation_loader, scheduler, saveModel=True,
+            use_early_stopping=(
+                config.early_stopping and not select_last_checkpoint
+            ),
+            early_stopping_patience=config.early_stopping_patience,
+            selection_name=(
+                "fixed_refit" if fixed_epoch_refit else "validation"
+            ),
+            select_last_epoch=select_last_checkpoint,
+            checkpoint_min_fraction=float(
+                getattr(model, "checkpoint_min_fraction", 0.0)
+            ),
+        )
+        normalization_state_path = self._save_checkpoint_normalization_state(
+            model_path, split["normalization_state"]
+        )
 
         results = {}
         for item in configs:
@@ -409,6 +500,10 @@ class ExperimentRunner:
                     torch.as_tensor(record["labels"], dtype=torch.float32).unsqueeze(1),
                 ), batch_size=item.batch_size, shuffle=False,
             )
+            if hasattr(best_model, "set_auxiliary_context"):
+                best_model.set_auxiliary_context(
+                    self._condition_vector(item.test_bearing, item)
+                )
             predictions, true_values, metrics, raw_predictions = self._evaluate_model(
                 best_model, test_loader
             )
@@ -435,6 +530,7 @@ class ExperimentRunner:
                 "raw_predictions": raw_predictions,
                 "true_values": true_values,
                 "model_path": model_path,
+                "normalization_state_path": normalization_state_path,
                 "parameters": total_params,
                 "exp_dir": exp_dir,
             }
@@ -534,6 +630,38 @@ class ExperimentRunner:
                 )
         features = record["features"]
         labels = record["rul_labels"]
+        feature_names = list(record.get("feature_names", FEATURE_NAMES))
+        feature_group = str(
+            getattr(config, "feature_group", "full") or "full"
+        ).lower()
+        if feature_group != "full":
+            allowed_names = (
+                set(TIME_FEATURE_NAMES)
+                if feature_group == "time"
+                else set(FREQ_FEATURE_NAMES)
+                if feature_group == "frequency"
+                else None
+            )
+            if allowed_names is None:
+                raise ValueError(
+                    "feature_group must be 'full', 'time', or 'frequency'"
+                )
+            selected = [
+                index for index, name in enumerate(feature_names)
+                if name in allowed_names
+            ]
+            expected = (
+                len(TIME_FEATURE_NAMES)
+                if feature_group == "time"
+                else len(FREQ_FEATURE_NAMES)
+            )
+            if len(selected) != expected:
+                raise ValueError(
+                    f"Expected {expected} {feature_group} features, "
+                    f"found {len(selected)}"
+                )
+            features = features[..., selected]
+            feature_names = [feature_names[index] for index in selected]
         self._validate_feature_shape_for_model(
             features, bearing_name, config.model_type
         )
@@ -568,6 +696,11 @@ class ExperimentRunner:
             ).lower()
             if normalization_mode in {"per_bearing", "independent"}:
                 features, _ = DataPipeline.normalize_point_feature_array(features)
+                normalization_applied = True
+            elif normalization_mode == "online_expanding":
+                features, _ = (
+                    DataPipeline.normalize_feature_array_online_expanding(features)
+                )
                 normalization_applied = True
             elif normalization_mode in {
                 "causal_prefix", "prefix_causal", "online_prefix",
@@ -607,11 +740,18 @@ class ExperimentRunner:
                 features, labels, config
             )
             features = self._select_input_channels(features, channel_selection)
+        hold_steps = int(getattr(config, "forecast_hold_steps", 0) or 0)
+        if hold_steps > 0:
+            features = self._apply_forecast_hold(features, hold_steps)
+        if bool(getattr(config, "condition_channels", False)):
+            features = self._append_condition_channels(
+                features, bearing_name, config
+            )
         labels = self._apply_label_mode(labels, config)
         return {
             "features": features,
             "labels": labels,
-            "feature_names": record["feature_names"],
+            "feature_names": feature_names,
             "channel_names": self._selected_channel_names(
                 record.get("channel_names"), channel_selection
             ),
@@ -619,6 +759,93 @@ class ExperimentRunner:
             "recovered_legacy_windows": recovered_legacy_windows,
             "normalization_applied": normalization_applied,
         }
+
+    @staticmethod
+    def _condition_vector(bearing_name, config):
+        features_dir = str(getattr(config, "features_dir", "")).lower()
+        if "femto" in features_dir:
+            names = sorted(FEMTO_ST_GROUPS)
+            condition = infer_femto_st_group(bearing_name)
+        else:
+            names = sorted(XJTU_CONDITION_BEARINGS)
+            condition = infer_condition_from_bearing(bearing_name)
+        if condition not in names:
+            raise ValueError(
+                f"Cannot map bearing {bearing_name!r} to condition {condition!r}"
+            )
+        vector = np.zeros(len(names), dtype=np.float32)
+        vector[names.index(condition)] = 1.0
+        return vector
+
+    @staticmethod
+    def _append_condition_channels(features, bearing_name, config):
+        """Append a three-channel one-hot operating-condition vector.
+
+        Conditions are known metadata (speed/load), not RUL labels.  For
+        channel-separated windows the same one-hot vector is repeated for each
+        measurement channel so the flattened input contains one copy per
+        time step.
+        """
+        import numpy as np
+
+        features_dir = str(getattr(config, "features_dir", "")).lower()
+        if "femto" in features_dir:
+            names = sorted(FEMTO_ST_GROUPS)
+            condition = infer_femto_st_group(bearing_name)
+        else:
+            names = sorted(XJTU_CONDITION_BEARINGS)
+            condition = infer_condition_from_bearing(bearing_name)
+        if condition not in names:
+            raise ValueError(
+                f"Cannot map bearing {bearing_name!r} to condition {condition!r}"
+            )
+        index = names.index(condition)
+        one_hot = np.zeros((features.shape[0], features.shape[1], len(names)),
+                           dtype=features.dtype)
+        one_hot[..., index] = 1.0
+        if features.ndim == 3:
+            return np.concatenate((features, one_hot), axis=-1)
+        if features.ndim == 4:
+            # Flatten the two measurement channels first and append exactly
+            # one condition vector per time step.  Repeating the one-hot per
+            # channel creates duplicate constant columns and destabilizes the
+            # frontend.
+            channels, descriptors = features.shape[2], features.shape[3]
+            flattened = features.reshape(
+                features.shape[0], features.shape[1], channels * descriptors
+            )
+            return np.concatenate((flattened, one_hot), axis=-1)
+        raise ValueError(
+            f"condition_channels supports 3D/4D windows, got {features.shape}"
+        )
+
+    @staticmethod
+    def _apply_forecast_hold(features, steps):
+        """Replace the last ``steps`` samples with the last observed sample.
+
+        This is a strictly causal H-step-ahead protocol: the model never sees
+        any sample after ``t-H``, while the label remains the RUL at ``t``.
+        Applying the identical transform to every candidate keeps model
+        comparisons fair.
+        """
+        steps = int(steps)
+        if steps < 0:
+            raise ValueError("forecast_hold_steps must be non-negative")
+        if steps == 0:
+            return features
+        if features.ndim not in (3, 4):
+            raise ValueError(
+                "forecast_hold_steps supports [N,T,C] and [N,T,channels,"
+                f"features] windows, got {features.shape}"
+            )
+        if steps >= features.shape[1]:
+            raise ValueError(
+                "forecast_hold_steps must be smaller than the window length"
+            )
+        held = features[:, -steps - 1 : -steps]
+        features = features.copy()
+        features[:, -steps:] = held
+        return features
 
     def _format_shared_model_inputs(self, X_train, X_validation,
                                     channel_names, config):
@@ -671,163 +898,12 @@ class ExperimentRunner:
     def _evaluate_model(self, model, test_loader):
         model.eval()
         predictions_list, true_values_list = [], []
-        clock_means, clock_values = [], []
-        condition_rates, first_passage_values = [], []
-        bounded_corrections = []
-        clock_modulation_stds = []
-        clock_residual_alphas, clock_unit_deviations = [], []
-        cumulative_damage_finals, generator_semigroup_errors = [], []
-        generator_spectral_abscissae, health_operator_minima = [], []
-        blend_gate_means, damage_increment_sequences = [], []
-        reliability_gates, direct_uncertainties = [], []
-        physics_uncertainties, head_disagreements = [], []
-        reliability_target_errors, reliability_oracle_matches = [], []
-        direct_head_errors, physics_head_errors, oracle_head_errors = [], [], []
-        degradation_predictions, degradation_coordinates = [], []
         with torch.no_grad():
             for data, label in test_loader:
                 data = data.to(self.device)
                 if getattr(model, "supports_auxiliary_loss", False):
                     output = model(data, return_aux=True)
                     prediction = output["prediction"]
-                    if "damage_clock" in output:
-                        clock = output["damage_clock"].detach().cpu()
-                        clock_values.append(clock.reshape(-1).numpy())
-                        clock_means.append(
-                            clock.mean(dim=tuple(range(1, clock.ndim))).numpy()
-                        )
-                    if "condition_clock_rate" in output:
-                        condition_rates.append(
-                            output["condition_clock_rate"].detach().cpu()
-                            .reshape(-1).numpy()
-                        )
-                    if "first_passage_prediction" in output:
-                        first_passage = output["first_passage_prediction"]
-                        first_passage_values.append(
-                            first_passage.detach().cpu().reshape(-1).numpy()
-                        )
-                        bounded_corrections.append(
-                            torch.abs(prediction - first_passage)
-                            .detach().cpu().reshape(-1).numpy()
-                        )
-                    if "clock_residual_alpha" in output:
-                        clock_residual_alphas.append(
-                            output["clock_residual_alpha"]
-                            .detach().cpu().reshape(-1).numpy()
-                        )
-                    if "clock_unit_deviation" in output:
-                        clock_unit_deviations.append(
-                            output["clock_unit_deviation"]
-                            .detach().cpu().reshape(-1).numpy()
-                        )
-                    if "cumulative_damage" in output:
-                        cumulative_damage_finals.append(
-                            output["cumulative_damage"][:, -1]
-                            .detach().cpu().reshape(-1).numpy()
-                        )
-                    if "damage_increment" in output:
-                        damage_increment_sequences.append(
-                            output["damage_increment"].detach().cpu().squeeze(-1).numpy()
-                        )
-                    if hasattr(model, "_generator_semigroup_error"):
-                        generator_semigroup_errors.append(
-                            float(
-                                model._generator_semigroup_error(output)
-                                .detach().cpu()
-                            )
-                        )
-                    if bool(getattr(model, "jps_use_exact_generator", False)):
-                        generator = model._health_generator(
-                            output["condition_features"]
-                        ).detach().float()
-                        spectral = torch.linalg.eigvals(generator).real.max(dim=-1).values
-                        generator_spectral_abscissae.append(
-                            spectral.cpu().numpy()
-                        )
-                        health_operator_minima.append(
-                            float(output["health_operators"].detach().min().cpu())
-                        )
-                    if "blend_gate" in output:
-                        blend_gate_means.append(
-                            output["blend_gate"].detach().cpu().reshape(-1).numpy()
-                        )
-                    if "reliability_gate" in output:
-                        gate = output["reliability_gate"].detach()
-                        direct = output["direct_prediction"].detach()
-                        physics = output["first_passage_prediction"].detach()
-                        target = label.to(
-                            device=direct.device, dtype=direct.dtype
-                        )
-                        direct_error = torch.abs(direct - target)
-                        physics_error = torch.abs(physics - target)
-                        temperature = float(
-                            getattr(
-                                model,
-                                "jps_reliability_temperature",
-                                0.05,
-                            )
-                        )
-                        soft_target = torch.sigmoid(
-                            (physics_error - direct_error)
-                            / max(temperature, 1e-8)
-                        )
-                        reliability_gates.append(
-                            gate.cpu().reshape(-1).numpy()
-                        )
-                        reliability_target_errors.append(
-                            torch.abs(gate - soft_target)
-                            .cpu().reshape(-1).numpy()
-                        )
-                        reliability_oracle_matches.append(
-                            (
-                                (gate >= 0.5)
-                                == (direct_error <= physics_error)
-                            ).float().cpu().reshape(-1).numpy()
-                        )
-                        direct_head_errors.append(
-                            direct_error.cpu().reshape(-1).numpy()
-                        )
-                        physics_head_errors.append(
-                            physics_error.cpu().reshape(-1).numpy()
-                        )
-                        oracle_head_errors.append(
-                            torch.minimum(direct_error, physics_error)
-                            .cpu().reshape(-1).numpy()
-                        )
-                    if "direct_uncertainty" in output:
-                        direct_uncertainties.append(
-                            output["direct_uncertainty"]
-                            .detach().cpu().reshape(-1).numpy()
-                        )
-                    if "physics_uncertainty" in output:
-                        physics_uncertainties.append(
-                            output["physics_uncertainty"]
-                            .detach().cpu().reshape(-1).numpy()
-                        )
-                    if "head_disagreement" in output:
-                        head_disagreements.append(
-                            output["head_disagreement"]
-                            .detach().cpu().reshape(-1).numpy()
-                        )
-                    if "clock_log_modulation" in output:
-                        clock_modulation_stds.append(
-                            float(
-                                output["clock_log_modulation"]
-                                .detach()
-                                .std(unbiased=False)
-                                .cpu()
-                            )
-                        )
-                    if "degradation_prediction" in output:
-                        degradation_predictions.append(
-                            output["degradation_prediction"]
-                            .detach().cpu().reshape(-1).numpy()
-                        )
-                    if "degradation_coordinate" in output:
-                        degradation_coordinates.append(
-                            output["degradation_coordinate"]
-                            .detach().cpu().reshape(-1).numpy()
-                        )
                 else:
                     prediction = model(data)
                 predictions_list.append(prediction.cpu().numpy())
@@ -858,146 +934,16 @@ class ExperimentRunner:
             ))),
         }
         if not np.array_equal(raw_predictions, predictions):
-            metrics.update(
-                {
-                    "trajectory_projection_raw_RMSE": float(
-                        np.sqrt(mean_squared_error(true_values, raw_predictions))
-                    ),
-                    "trajectory_projection_adjustment_RMS": float(
-                        np.sqrt(np.mean((predictions - raw_predictions) ** 2))
-                    ),
-                }
-            )
+            metrics.update({
+                "trajectory_projection_raw_RMSE": float(
+                    np.sqrt(mean_squared_error(true_values, raw_predictions))
+                ),
+                "trajectory_projection_adjustment_RMS": float(
+                    np.sqrt(np.mean((predictions - raw_predictions) ** 2))
+                ),
+            })
         if hasattr(model, "get_koopman_diagnostics"):
             metrics.update(model.get_koopman_diagnostics())
-        if clock_values:
-            flat_clock = np.concatenate(clock_values)
-            per_sample_clock = np.concatenate(clock_means)
-            metrics.update(
-                {
-                    "clock_mean": float(np.mean(flat_clock)),
-                    "clock_std": float(np.std(flat_clock)),
-                    "clock_min": float(np.min(flat_clock)),
-                    "clock_max": float(np.max(flat_clock)),
-                    "clock_label_correlation": (
-                        float(np.corrcoef(per_sample_clock, true_values)[0, 1])
-                        if np.std(per_sample_clock) > 1e-12
-                        and np.std(true_values) > 1e-12
-                        else 0.0
-                    ),
-                }
-            )
-        if condition_rates:
-            metrics["condition_clock_rate_mean"] = float(
-                np.mean(np.concatenate(condition_rates))
-            )
-        if first_passage_values:
-            metrics["first_passage_mean"] = float(
-                np.mean(np.concatenate(first_passage_values))
-            )
-            metrics["bounded_residual_abs_mean"] = float(
-                np.mean(np.concatenate(bounded_corrections))
-            )
-        if clock_modulation_stds:
-            metrics["clock_log_modulation_std"] = float(
-                np.mean(clock_modulation_stds)
-            )
-        if clock_residual_alphas:
-            alpha = np.concatenate(clock_residual_alphas)
-            metrics["clock_residual_alpha_mean"] = float(np.mean(alpha))
-            metrics["clock_residual_alpha_abs_mean"] = float(
-                np.mean(np.abs(alpha))
-            )
-        if clock_unit_deviations:
-            metrics["clock_unit_deviation_mean"] = float(
-                np.mean(np.concatenate(clock_unit_deviations))
-            )
-        if cumulative_damage_finals:
-            cumulative = np.concatenate(cumulative_damage_finals)
-            metrics["cumulative_damage_final_mean"] = float(np.mean(cumulative))
-            metrics["cumulative_damage_final_std"] = float(np.std(cumulative))
-        if generator_semigroup_errors:
-            metrics["generator_semigroup_error"] = float(
-                np.mean(generator_semigroup_errors)
-            )
-        if generator_spectral_abscissae:
-            spectral = np.concatenate(generator_spectral_abscissae)
-            metrics["generator_spectral_abscissa_max"] = float(np.max(spectral))
-            metrics["generator_stability_violation_rate"] = float(
-                np.mean(spectral > 1e-7)
-            )
-        if health_operator_minima:
-            metrics["health_operator_min"] = float(np.min(health_operator_minima))
-        if blend_gate_means:
-            metrics["blend_gate_mean"] = float(
-                np.mean(np.concatenate(blend_gate_means))
-            )
-        if reliability_gates:
-            gate = np.concatenate(reliability_gates)
-            metrics["reliability_gate_mean"] = float(np.mean(gate))
-            metrics["reliability_gate_std"] = float(np.std(gate))
-            metrics["reliability_gate_target_mae"] = float(
-                np.mean(np.concatenate(reliability_target_errors))
-            )
-            metrics["reliability_gate_oracle_accuracy"] = float(
-                np.mean(np.concatenate(reliability_oracle_matches))
-            )
-            metrics["direct_head_MAE"] = float(
-                np.mean(np.concatenate(direct_head_errors))
-            )
-            metrics["physics_head_MAE"] = float(
-                np.mean(np.concatenate(physics_head_errors))
-            )
-            metrics["oracle_head_MAE"] = float(
-                np.mean(np.concatenate(oracle_head_errors))
-            )
-        if direct_uncertainties:
-            metrics["direct_uncertainty_mean"] = float(
-                np.mean(np.concatenate(direct_uncertainties))
-            )
-        if physics_uncertainties:
-            metrics["physics_uncertainty_mean"] = float(
-                np.mean(np.concatenate(physics_uncertainties))
-            )
-        if head_disagreements:
-            metrics["head_disagreement_mean"] = float(
-                np.mean(np.concatenate(head_disagreements))
-            )
-        if degradation_predictions:
-            task_prediction = np.concatenate(degradation_predictions)
-            metrics["rs_degradation_head_MAE"] = float(
-                np.mean(np.abs(task_prediction - true_values))
-            )
-            metrics["rs_degradation_head_correlation"] = (
-                float(np.corrcoef(task_prediction, true_values)[0, 1])
-                if np.std(task_prediction) > 1e-12
-                and np.std(true_values) > 1e-12
-                else 0.0
-            )
-        if degradation_coordinates:
-            coordinate = np.concatenate(degradation_coordinates)
-            metrics["rs_coordinate_label_correlation"] = (
-                float(np.corrcoef(coordinate, true_values)[0, 1])
-                if np.std(coordinate) > 1e-12
-                and np.std(true_values) > 1e-12
-                else 0.0
-            )
-        if damage_increment_sequences:
-            increments = np.concatenate(damage_increment_sequences, axis=0)
-            if increments.shape[0] > 1 and increments.shape[1] > 1:
-                current = np.log(np.clip(increments[:-1, 1:], 1e-8, None))
-                following = np.log(np.clip(increments[1:, :-1], 1e-8, None))
-                metrics["clock_overlap_error"] = float(
-                    np.mean(np.abs(current - following))
-                )
-        if hasattr(model, "lifetime_reference_steps"):
-            metrics["lifetime_reference_steps"] = float(
-                model.lifetime_reference_steps
-            )
-        if hasattr(model, "first_passage_horizons"):
-            metrics["rollout_horizon_max"] = float(
-                model.first_passage_horizons.detach().cpu().max()
-            )
         return predictions, true_values, metrics, raw_predictions
 
     @staticmethod
@@ -1165,7 +1111,7 @@ class ExperimentRunner:
             pass
         elif mode in {
             "per_bearing", "independent", "causal_prefix",
-            "prefix_causal", "online_prefix",
+            "prefix_causal", "online_prefix", "online_expanding",
         }:
             test_features, _ = self._normalize_one_bearing(test_features, config)
         elif mode in {"train_only", "train"}:
@@ -1208,15 +1154,78 @@ class ExperimentRunner:
 
         # 2. Create DataLoaders (already normalized, skip the global scaler)
         print("\n[2/5] Creating DataLoaders...")
-        sample_weights = None
-        if getattr(config, "condition_balanced_sampling", False):
-            sample_weights = self._make_condition_bearing_balanced_weights(
-                train_group_ids, train_bearing_names, y_train, config
+        noise_std = float(getattr(config, "train_noise_std", 0.0) or 0.0)
+        if noise_std > 0.0:
+            noise_rng = np.random.default_rng(config.seed + 7919)
+            noisy = X_train + noise_rng.normal(
+                0.0, noise_std, size=X_train.shape
+            ).astype(X_train.dtype)
+            X_train = np.concatenate((X_train, noisy), axis=0)
+            y_train = np.concatenate((y_train, y_train), axis=0)
+            train_group_ids = np.concatenate(
+                (train_group_ids, train_group_ids), axis=0
             )
-            print("  Applied condition-then-bearing balanced sampling.")
-        elif config.balanced_sampling:
+            if train_conditions is not None:
+                train_conditions = np.concatenate(
+                    (train_conditions, train_conditions), axis=0
+                )
+            print(f"  Train noise augmentation: std={noise_std}, doubled data")
+        if bool(getattr(config, "condition_mixup", False)):
+            if train_conditions is None:
+                raise ValueError("condition_mixup requires condition metadata")
+            alpha = float(getattr(config, "condition_mixup_alpha", 0.4))
+            ratio = float(getattr(config, "condition_mixup_ratio", 0.5))
+            cond_ids = np.argmax(train_conditions, axis=1)
+            rng = np.random.default_rng(config.seed + 104729)
+            mixed_x, mixed_y = [], []
+            for a in range(train_conditions.shape[1]):
+                for b in range(a + 1, train_conditions.shape[1]):
+                    ia = np.flatnonzero(cond_ids == a)
+                    ib = np.flatnonzero(cond_ids == b)
+                    n = int(min(len(ia), len(ib)) * ratio)
+                    if n <= 0:
+                        continue
+                    xa = X_train[rng.choice(ia, n, replace=True)]
+                    xb = X_train[rng.choice(ib, n, replace=True)]
+                    lam = rng.beta(alpha, alpha, size=(n, 1, 1)).astype(X_train.dtype)
+                    mixed_x.append(lam * xa + (1.0 - lam) * xb)
+                    mixed_y.append(lam.reshape(n) * y_train[rng.choice(ia, n, replace=True)] + (1.0 - lam.reshape(n)) * y_train[rng.choice(ib, n, replace=True)])
+            if mixed_x:
+                extra_x = np.concatenate(mixed_x, axis=0)
+                extra_y = np.concatenate(mixed_y, axis=0)
+                X_train = np.concatenate((X_train, extra_x), axis=0)
+                y_train = np.concatenate((y_train, extra_y), axis=0)
+                next_group = int(train_group_ids.max()) + 1
+                train_group_ids = np.concatenate(
+                    (train_group_ids, np.full(len(extra_y), next_group, dtype=train_group_ids.dtype))
+                )
+                print(f"  Condition mixup: added {len(extra_y)} samples")
+                # Mixed windows have no single condition; do not append the
+                # pre-mixup condition matrix to the auxiliary context.
+                train_conditions = None
+        sample_weights = None
+        if config.balanced_sampling:
             sample_weights = self._make_balanced_sample_weights(
                 train_group_ids, y_train, config
+            )
+        if bool(getattr(config, "condition_balanced", False)):
+            if train_conditions is None:
+                raise ValueError("condition_balanced requires condition metadata")
+            condition_ids = np.argmax(train_conditions, axis=1)
+            counts = np.bincount(condition_ids, minlength=train_conditions.shape[1])
+            per_window = 1.0 / (
+                train_conditions.shape[1] * counts[condition_ids]
+            )
+            per_window = per_window / np.mean(per_window)
+            if sample_weights is None:
+                sample_weights = per_window.astype(np.float64)
+            else:
+                sample_weights = (
+                    np.asarray(sample_weights, dtype=np.float64) * per_window
+                )
+            print(
+                "  Condition-balanced sampling: counts="
+                f"{counts.tolist()}"
             )
             print("  Applied bearing-balanced weighted sampling.")
         train_loader, validation_loader, _ = DataPipeline.create_dataloaders(
@@ -1229,6 +1238,9 @@ class ExperimentRunner:
             sample_weights=sample_weights,
             sampling_generator=self._make_torch_generator(
                 config.seed, "train_sampling"
+            ),
+            train_extra=self._bearing_label_declines(
+                train_labels_list, train_group_ids
             ),
         )
         if str(getattr(config, "validation_aggregation", "sample")).lower() == "macro_bearing":
@@ -1305,7 +1317,8 @@ class ExperimentRunner:
             else getattr(configs_model, "learning_rate", 5e-5)
         )
         model_seed = self._seed_random_stream(
-            config.seed, "model_initialization"
+            getattr(config, "model_init_seed", None) or config.seed,
+            "model_initialization",
         )
         model = ModelFactory.create_model(config.model_type, configs_model)
         total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -1345,23 +1358,11 @@ class ExperimentRunner:
             early_stopping_patience=config.early_stopping_patience,
             selection_name="validation",
         )
+        normalization_state_path = self._save_checkpoint_normalization_state(
+            model_path, split["normalization_state"]
+        )
 
         # 4. Evaluation
-        if hasattr(best_model, "calibrate_temporal_postprocessor"):
-            calibration = best_model.calibrate_temporal_postprocessor(
-                X_validation,
-                y_validation,
-                [len(labels) for labels in validation_labels_list],
-                batch_size=config.batch_size,
-            )
-            if calibration is not None:
-                print(
-                    "  Validation-selected temporal postprocessor: "
-                    f"scale={calibration['temporal_correction_scale']:.2f}, "
-                    f"CATF gain={calibration['catf_decrease_gain']:.2f}, "
-                    f"dual alpha={calibration.get('dual_fusion_alpha')}, "
-                    f"macro MSE={calibration['validation_macro_MSE']:.6f}"
-                )
 
         print("\n[4/5] Evaluating...")
         predictions, true_values, auxiliary_metrics, raw_predictions = self._evaluate_model(
@@ -1497,6 +1498,7 @@ class ExperimentRunner:
             "raw_predictions": raw_predictions,
             "true_values": true_values,
             "model_path": model_path,
+            "normalization_state_path": normalization_state_path,
             "parameters": total_params,
             "exp_dir": exp_dir,
         }
@@ -1522,6 +1524,23 @@ class ExperimentRunner:
         )
 
     @staticmethod
+    def _bearing_label_declines(labels_list, group_ids):
+        """Return the bearing-level normalized-RUL decline for each window."""
+
+        declines = [
+            1.0 / float(max(len(labels) - 1, 1))
+            for labels in labels_list
+        ]
+        groups = np.asarray(group_ids, dtype=np.int64).reshape(-1)
+        return np.asarray(
+            [
+                declines[int(group)] if 0 <= int(group) < len(declines) else 0.0
+                for group in groups
+            ],
+            dtype=np.float32,
+        )
+
+    @staticmethod
     def _make_balanced_sample_weights(group_ids, labels=None, config=None):
         group_ids = np.asarray(group_ids, dtype=np.int64)
         unique_groups, counts = np.unique(group_ids, return_counts=True)
@@ -1534,44 +1553,6 @@ class ExperimentRunner:
             late_weight = float(getattr(config, "late_sample_weight", 0.0))
             labels = np.asarray(labels, dtype=np.float64).reshape(-1)
             weights *= 1.0 + late_weight * np.square(np.clip(1.0 - labels, 0.0, 1.0))
-        weights *= len(weights) / np.sum(weights)
-        return weights
-
-    @staticmethod
-    def _make_condition_bearing_balanced_weights(
-        group_ids, bearing_names, labels=None, config=None
-    ):
-        """Give conditions equal mass, then bearings equal mass per condition."""
-
-        group_ids = np.asarray(group_ids, dtype=np.int64)
-        bearing_names = list(bearing_names)
-        if set(np.unique(group_ids)) != set(range(len(bearing_names))):
-            raise ValueError("Training group IDs must align with bearing_names")
-        conditions = [str(name).split("_")[0] for name in bearing_names]
-        condition_counts = {
-            condition: conditions.count(condition) for condition in set(conditions)
-        }
-        sample_counts = {
-            group_id: int(np.sum(group_ids == group_id))
-            for group_id in range(len(bearing_names))
-        }
-        weights = np.asarray(
-            [
-                1.0
-                / (
-                    condition_counts[conditions[group_id]]
-                    * sample_counts[group_id]
-                )
-                for group_id in group_ids
-            ],
-            dtype=np.float64,
-        )
-        if labels is not None:
-            late_weight = float(getattr(config, "late_sample_weight", 0.0))
-            labels = np.asarray(labels, dtype=np.float64).reshape(-1)
-            weights *= 1.0 + late_weight * np.square(
-                np.clip(1.0 - labels, 0.0, 1.0)
-            )
         weights *= len(weights) / np.sum(weights)
         return weights
 
@@ -1821,6 +1802,17 @@ class ExperimentRunner:
             print("  Applied per-bearing StandardScaler normalization.")
             return normalized_train, normalized_test, [*scalers, test_scaler]
 
+        if mode == "online_expanding":
+            normalized_train = [
+                DataPipeline.normalize_feature_array_online_expanding(features)[0]
+                for features in train_features_list
+            ]
+            normalized_test, _ = (
+                DataPipeline.normalize_feature_array_online_expanding(test_features)
+            )
+            print("  Applied online expanding normalization.")
+            return normalized_train, normalized_test, [None] * (len(normalized_train) + 1)
+
         if mode in ("causal_prefix", "prefix_causal", "online_prefix"):
             normalized_train = []
             scalers = []
@@ -1935,7 +1927,7 @@ class ExperimentRunner:
         ).lower()
         if normalization_mode not in {
             "per_bearing", "independent", "causal_prefix", "prefix_causal",
-            "online_prefix", "train_only", "train", "none", "no", "false"
+            "online_prefix", "online_expanding", "train_only", "train", "none", "no", "false"
         }:
             raise ValueError(
                 "Validation-based training supports normalization_mode "
@@ -1944,7 +1936,7 @@ class ExperimentRunner:
         if inputs_pre_normalized:
             if normalization_mode not in {
                 "per_bearing", "independent", "causal_prefix",
-                "prefix_causal", "online_prefix",
+                "prefix_causal", "online_prefix", "online_expanding",
             }:
                 raise ValueError(
                     "Pre-normalized point features are incompatible with "
@@ -1971,7 +1963,7 @@ class ExperimentRunner:
             for features in features_list:
                 if normalization_mode in {
                     "per_bearing", "independent", "causal_prefix",
-                    "prefix_causal", "online_prefix",
+                    "prefix_causal", "online_prefix", "online_expanding",
                 }:
                     features, _ = self._normalize_one_bearing(features, config)
                 else:
@@ -2035,7 +2027,7 @@ class ExperimentRunner:
             ):
                 if normalization_mode in {
                     "per_bearing", "independent", "causal_prefix",
-                    "prefix_causal", "online_prefix",
+                    "prefix_causal", "online_prefix", "online_expanding",
                 }:
                     features, _ = self._normalize_one_bearing(features, config)
                 else:
@@ -2116,6 +2108,12 @@ class ExperimentRunner:
                             optimization_features, held_out_features
                         )
                     )
+                elif normalization_mode == "online_expanding":
+                    normalized_features, _ = (
+                        DataPipeline.normalize_feature_array_online_expanding(features)
+                    )
+                    optimization_features = normalized_features[train_mask]
+                    held_out_features = normalized_features[validation_indices]
                 elif normalization_mode in {
                     "causal_prefix", "prefix_causal", "online_prefix",
                 }:
@@ -2172,6 +2170,12 @@ class ExperimentRunner:
                             optimization_features, held_out_features
                         )
                     )
+                elif normalization_mode == "online_expanding":
+                    normalized_features, _ = (
+                        DataPipeline.normalize_feature_array_online_expanding(features)
+                    )
+                    optimization_features = normalized_features[train_mask]
+                    held_out_features = normalized_features[validation_indices]
                 elif normalization_mode in {
                     "causal_prefix", "prefix_causal", "online_prefix",
                 }:

@@ -66,8 +66,10 @@ class DataPipeline:
             raise ValueError("segment_stride must be >= 1")
         self.fs = fs
         self.denoising_mode = str(denoising_mode or 'wavelet').lower()
-        if self.denoising_mode not in {'wavelet', 'none', 'raw'}:
-            raise ValueError("denoising_mode must be 'wavelet' or 'none'")
+        if self.denoising_mode not in {'wavelet', 'causal_wavelet', 'none', 'raw'}:
+            raise ValueError(
+                "denoising_mode must be 'wavelet', 'causal_wavelet', or 'none'"
+            )
         self.denoiser = WaveletPacketDenoiser(
             wavelet=wavelet,
             level=wavelet_level,
@@ -138,6 +140,22 @@ class DataPipeline:
         if self.denoising_mode in {'none', 'raw'}:
             print("Step 2 override: keeping raw feature trends (causal mode)...")
             denoised_features = raw_features.copy()
+        elif self.denoising_mode == 'causal_wavelet':
+            print("Step 2: prefix-only wavelet packet denoising...")
+            if is_dual_channel:
+                denoised_features = np.zeros_like(raw_features)
+                for ch_idx, ch_name in enumerate(channel_names):
+                    denoised_features[:, ch_idx, :] = \
+                        self.denoiser.denoise_feature_trends_causal(
+                            raw_features[:, ch_idx, :],
+                            feature_names=FEATURE_NAMES,
+                            bearing_name=f'{bearing_name}/{ch_name}',
+                        )
+            else:
+                denoised_features = self.denoiser.denoise_feature_trends_causal(
+                    raw_features, feature_names=FEATURE_NAMES,
+                    bearing_name=bearing_name,
+                )
         elif is_dual_channel:
             denoised_features = np.zeros_like(raw_features)
             for ch_idx, ch_name in enumerate(channel_names):
@@ -526,6 +544,30 @@ class DataPipeline:
         )
 
     @staticmethod
+    def normalize_feature_array_online_expanding(features, epsilon=1e-8):
+        """Standardize each time point with statistics from its causal prefix."""
+        features = np.asarray(features, dtype=np.float64)
+        if features.ndim < 2:
+            raise ValueError("features must have a time axis and at least one feature axis")
+        flat = features.reshape(features.shape[0], -1)
+        normalized = np.zeros_like(flat)
+        mean = np.zeros(flat.shape[1], dtype=np.float64)
+        squared_deviation = np.zeros_like(mean)
+        for index, value in enumerate(flat, start=1):
+            delta = value - mean
+            mean += delta / index
+            squared_deviation += delta * (value - mean)
+            variance = squared_deviation / index
+            scale = np.sqrt(np.maximum(variance, 0.0))
+            normalized[index - 1] = np.divide(
+                value - mean,
+                scale,
+                out=np.zeros_like(value),
+                where=scale > float(epsilon),
+            )
+        return normalized.reshape(features.shape).astype(np.float32), None
+
+    @staticmethod
     def normalize_point_feature_array_causal_prefix(features, prefix_count=5):
         """Causal-prefix counterpart of point-level channel normalization."""
 
@@ -632,6 +674,119 @@ class DataPipeline:
 
         scaler_output = frozen_scalers[0] if channel_axis is None else frozen_scalers
         return normalized.astype(np.float32), scaler_output
+
+    NORMALIZATION_STATE_FILENAME = "normalization_state.npz"
+
+    @staticmethod
+    def _filesystem_path(path):
+        absolute = os.path.abspath(os.fspath(path))
+        if (
+            os.name == "nt"
+            and len(absolute) >= 240
+            and not absolute.startswith("\\\\?\\")
+        ):
+            return "\\\\?\\" + absolute
+        return absolute
+
+    @staticmethod
+    def normalization_state_path(checkpoint_path):
+        """Return the numeric scaler sidecar associated with a checkpoint."""
+        return os.path.join(
+            os.path.dirname(os.path.abspath(os.fspath(checkpoint_path))),
+            DataPipeline.NORMALIZATION_STATE_FILENAME,
+        )
+
+    @staticmethod
+    def save_normalization_state(scaler, checkpoint_path):
+        """Save a fitted single/dual-channel StandardScaler without pickle.
+
+        The sidecar contains numeric arrays only and is written atomically next
+        to its model checkpoint.  Loading restores one StandardScaler for a
+        single-channel input or a list of two for dual-channel inputs.
+        """
+        channel_separate = not isinstance(scaler, StandardScaler)
+        scalers = list(scaler) if channel_separate else [scaler]
+        if (channel_separate and len(scalers) != 2) or (
+            not channel_separate and len(scalers) != 1
+        ) or not all(isinstance(item, StandardScaler) for item in scalers):
+            raise ValueError(
+                "Normalization state must be one StandardScaler or a list of two"
+            )
+        means, scales, feature_counts = [], [], []
+        for item in scalers:
+            mean = np.asarray(item.mean_, dtype=np.float64)
+            scale = np.asarray(item.scale_, dtype=np.float64)
+            if mean.ndim != 1 or scale.shape != mean.shape or mean.size == 0:
+                raise ValueError("Invalid StandardScaler mean_/scale_ shape")
+            if not np.all(np.isfinite(mean)) or not np.all(np.isfinite(scale)):
+                raise ValueError("Normalization state must be finite")
+            if np.any(scale <= 0.0):
+                raise ValueError("StandardScaler scale_ must be positive")
+            if int(item.n_features_in_) != mean.size:
+                raise ValueError("StandardScaler n_features_in_ does not match mean_")
+            means.append(mean)
+            scales.append(scale)
+            feature_counts.append(int(item.n_features_in_))
+        if len(set(feature_counts)) != 1:
+            raise ValueError("All channel scalers must use the same feature count")
+
+        path = DataPipeline.normalization_state_path(checkpoint_path)
+        filesystem_path = DataPipeline._filesystem_path(path)
+        temporary_path = filesystem_path + ".tmp"
+        with open(temporary_path, "wb") as stream:
+            np.savez_compressed(
+                stream,
+                format_version=np.asarray(1, dtype=np.int64),
+                n_channels=np.asarray(len(scalers), dtype=np.int64),
+                mean_=np.stack(means),
+                scale_=np.stack(scales),
+                n_features_in_=np.asarray(feature_counts, dtype=np.int64),
+            )
+        os.replace(temporary_path, filesystem_path)
+        return path
+
+    @staticmethod
+    def load_normalization_state(checkpoint_path):
+        """Load the numeric scaler sidecar with pickle explicitly disabled."""
+        path = DataPipeline.normalization_state_path(checkpoint_path)
+        filesystem_path = DataPipeline._filesystem_path(path)
+        with np.load(filesystem_path, allow_pickle=False) as archive:
+            required = {
+                "format_version", "n_channels", "mean_", "scale_",
+                "n_features_in_",
+            }
+            if not required.issubset(archive.files):
+                raise ValueError(f"Incomplete normalization state: {path}")
+            if int(archive["format_version"].reshape(-1)[0]) != 1:
+                raise ValueError(f"Unsupported normalization state version: {path}")
+            n_channels = int(archive["n_channels"].reshape(-1)[0])
+            means = np.asarray(archive["mean_"], dtype=np.float64)
+            scales = np.asarray(archive["scale_"], dtype=np.float64)
+            feature_counts = np.asarray(archive["n_features_in_"], dtype=np.int64)
+        if n_channels not in (1, 2):
+            raise ValueError("Normalization state must contain one or two channels")
+        if feature_counts.shape != (n_channels,) or np.any(feature_counts <= 0):
+            raise ValueError("Invalid normalization state feature counts")
+        if means.shape != scales.shape or means.shape != (
+            n_channels, int(feature_counts[0])
+        ):
+            raise ValueError("Normalization state array shapes are inconsistent")
+        if np.any(feature_counts != feature_counts[0]):
+            raise ValueError("All channel scalers must use the same feature count")
+        if not np.all(np.isfinite(means)) or not np.all(np.isfinite(scales)):
+            raise ValueError("Normalization state must be finite")
+        if np.any(scales <= 0.0):
+            raise ValueError("StandardScaler scale_ must be positive")
+
+        scalers = []
+        for channel_index in range(n_channels):
+            item = StandardScaler()
+            item.mean_ = means[channel_index].copy()
+            item.scale_ = scales[channel_index].copy()
+            item.var_ = np.square(item.scale_)
+            item.n_features_in_ = int(feature_counts[channel_index])
+            scalers.append(item)
+        return scalers[0] if n_channels == 1 else scalers
 
     @staticmethod
     def transform_feature_array(features, scaler):
@@ -772,7 +927,8 @@ class DataPipeline:
     @staticmethod
     def create_dataloaders(train_features, train_labels, test_features, test_labels,
                            batch_size=16, workers=0, normalize=True,
-                           sample_weights=None, sampling_generator=None):
+                           sample_weights=None, sampling_generator=None,
+                           train_extra=None):
         """Create the training and evaluation PyTorch DataLoaders.
 
         Args:
@@ -804,6 +960,15 @@ class DataPipeline:
         test_label = torch.tensor(test_labels).float().unsqueeze(1)
 
         train_dataset = Data.TensorDataset(train_set, train_label)
+        if train_extra is not None:
+            train_extra = torch.as_tensor(train_extra, dtype=torch.float32)
+            if train_extra.ndim == 1:
+                train_extra = train_extra.unsqueeze(1)
+            if len(train_extra) != len(train_set):
+                raise ValueError("train_extra must align with train_features")
+            train_dataset = Data.TensorDataset(
+                train_set, train_label, train_extra
+            )
         # A dedicated generator keeps sample order independent from random
         # numbers consumed while constructing model branches.
         if sample_weights is not None:

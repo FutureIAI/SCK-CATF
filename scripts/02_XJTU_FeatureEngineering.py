@@ -53,8 +53,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=OUTPUT_CONTRACT)
     parser.add_argument("--data-path", default=DEFAULT_RAW)
     parser.add_argument(
-        "--denoising-mode", choices=("wavelet", "none"), default="wavelet",
-        help="Use none for causal online RUL experiments.",
+        "--denoising-mode", choices=("wavelet", "causal_wavelet", "none"),
+        default="wavelet",
+        help="Use causal_wavelet for prefix-only denoising or none for raw features.",
     )
     parser.add_argument("--features-dir", default=None)
     parser.add_argument("--plot-dir", default=None)
@@ -109,6 +110,8 @@ def main():
         args.features_dir or (
             os.path.join("outputs", "xjtu_sy", "bearing_features_causal")
             if args.denoising_mode == "none"
+            else os.path.join("outputs", "xjtu_sy", "bearing_features_causal_wavelet")
+            if args.denoising_mode == "causal_wavelet"
             else DEFAULT_FEATURES
         )
     )
@@ -116,6 +119,8 @@ def main():
         args.plot_dir or (
             os.path.join("outputs", "xjtu_sy", "raw_feature_plots")
             if args.denoising_mode == "none"
+            else os.path.join("outputs", "xjtu_sy", "causal_wavelet_plots")
+            if args.denoising_mode == "causal_wavelet"
             else DEFAULT_PLOTS
         )
     )

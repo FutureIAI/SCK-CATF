@@ -26,6 +26,9 @@ from typing import Any, Dict, List, Optional
 # under outputs/femto_st/ (see scripts/01-02 vs scripts/03-04).
 XJTU_SY_RAW_ARCHIVE = os.path.join("outputs", "xjtu_sy", "xjtu_sy_raw.npz")
 XJTU_SY_FEATURES_DIR = os.path.join("outputs", "xjtu_sy", "bearing_features")
+XJTU_SY_CAUSAL_FEATURES_DIR = os.path.join(
+    "outputs", "xjtu_sy", "bearing_features_causal_wavelet"
+)
 
 XJTU_CONDITION_BEARINGS = {
     '35Hz12kN': [f'Bearing1_{i}' for i in range(1, 6)],
@@ -39,12 +42,11 @@ ALL_BEARINGS = [
     for bearing in bearings
 ]
 
-# The locked XJTU-SY paper protocol uses Bearing3_1/Bearing3_3 for condition-3
-# training and Bearing3_4/Bearing3_5 for testing. Bearing3_2 is outside this
-# protocol because its acquisition record is incomplete/incompatible with the
-# original fixed comparison matrix. This exclusion applies only to XJTU-SY;
-# FEMTO-ST scripts explicitly opt in to their own Bearing3_2.
-EXCLUDED_BEARINGS = ('Bearing3_2',)
+# The locked RATK XJTU-SY protocol uses six training bearings
+# (Bearing1_1/Bearing1_2, Bearing2_1/Bearing2_2, Bearing3_1/Bearing3_3) and nine
+# test bearings. Bearing3_2 is retained in the condition-3 test set; no XJTU-SY
+# bearing is excluded from the evaluation population.
+EXCLUDED_BEARINGS = ()
 ACTIVE_BEARINGS = [
     bearing for bearing in ALL_BEARINGS if bearing not in EXCLUDED_BEARINGS
 ]
@@ -66,6 +68,9 @@ def infer_condition_from_bearing(bearing_name: str) -> str:
 # =====================================================================
 
 FEMTO_ST_FEATURES_DIR = os.path.join("outputs", "femto_st", "bearing_features")
+FEMTO_ST_CAUSAL_FEATURES_DIR = os.path.join(
+    "outputs", "femto_st", "bearing_features_causal_wavelet"
+)
 
 FEMTO_ST_GROUPS = {
     "group1": {
@@ -205,6 +210,22 @@ class ExperimentConfig:
     # temporal window.
     window_size: int = 10
     stride: int = 1
+    # Causal H-step-ahead forecast protocol: the last H samples of every
+    # window are replaced by the last observed sample (zero-order hold), so no
+    # information after t-H enters the input while the label remains RUL(t).
+    forecast_hold_steps: int = 0
+    # Append a three-channel one-hot operating-condition vector to every
+    # window.  The condition is known metadata (speed/load), not a label.
+    condition_channels: bool = False
+    # Pass a known operating-condition one-hot as an auxiliary training/test
+    # context instead of appending it to the feature vector.
+    condition_context: bool = False
+    condition_balanced: bool = False
+    condition_mixup: bool = False
+    condition_mixup_alpha: float = 0.4
+    condition_mixup_ratio: float = 0.5
+    loss_type: str = "mse"
+    train_noise_std: float = 0.0
     # One model sample is one window; no extra stack of adjacent windows.
     segment_count: int = 1
     segment_stride: int = 1
@@ -219,17 +240,16 @@ class ExperimentConfig:
     label_mode: str = 'window_normalized'
     # XJTU-SY channel input: 'horizontal', 'vertical', or 'both'.
     channel_selection: str = 'both'
+    # Feature group: full 34, time-domain 18, or frequency/time-frequency 16.
+    feature_group: str = 'full'
     # Targeted compatibility switch used by FEMTO-ST, whose Bearing3_2 is a
     # different physical record and belongs to its official training split.
     allow_excluded_training_bearings: bool = False
-    # The symmetric training-pool-only FEMTO sequence-length screen must also
-    # be able to hold out FEMTO's distinct Bearing3_2.  The runner accepts
-    # this switch only when ``features_dir`` identifies FEMTO data, so the
-    # locked XJTU-SY exclusion remains unchanged.
+    # Population guard retained for compatibility with the shared runner;
+    # the final RATK protocol uses the full XJTU-SY and PHM2012 splits.
     allow_excluded_evaluation_bearings: bool = False
-    # Model parameters
-    # SCK-CATF is the paper model. Use ``koopman`` for the Base Koopman control.
-    model_type: str = 'semigroup_koopman_catf'
+    # Model parameters (final RATK backbone only)
+    model_type: str = 'ratk_backbone'
     model_kwargs: Dict[str, Any] = field(default_factory=dict)
 
     # Training parameters
@@ -257,12 +277,10 @@ class ExperimentConfig:
     # stride-one windows from sharing original time points across the split.
     validation_gap: Optional[int] = None
     balanced_sampling: bool = False
-    # Hierarchical condition/bearing balancing is used by shared
-    # cross-condition models so long-lived bearings and populous conditions do
-    # not dominate optimization batches.
-    condition_balanced_sampling: bool = False
     late_sample_weight: float = 0.0
     seed: int = 42
+    # Optional model-initialization seed, independent of the data seed.
+    model_init_seed: Optional[int] = None
 
     # Data paths
     data_npz_path: str = ''
@@ -270,7 +288,3 @@ class ExperimentConfig:
     # Optional provenance guard for causal experiments.
     required_denoising_mode: Optional[str] = None
     output_dir: str = 'outputs'
-    # Optional exact checkpoint reuse for postprocessor recalibration or
-    # paired inference. The data split and model configuration are still
-    # rebuilt and validated by the runner.
-    pretrained_checkpoint: Optional[str] = None

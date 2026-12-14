@@ -34,14 +34,8 @@ BEARING_GROUPS = {
         "speed_hz": 40.0,
         "load_kn": 10.0,
         "train_bearings": ["Bearing3_1", "Bearing3_3"],
-        # Keep the excluded record in the physical condition inventory so the
-        # protocol audit can prove that it was deliberately omitted rather
-        # than silently lost.
         "test_bearings": ["Bearing3_2", "Bearing3_4", "Bearing3_5"],
-        "excluded_bearings": [
-            bearing for bearing in EXCLUDED_BEARINGS
-            if bearing.startswith("Bearing3_")
-        ],
+        "excluded_bearings": [],
     },
 }
 
@@ -85,7 +79,7 @@ def get_group_train_test_split(group_name: str) -> tuple[List[str], List[str]]:
     The first two active bearings train one shared condition-specific model;
     every remaining active bearing is used only for final evaluation.
     The locked XJTU-SY protocol uses Bearing3_1/Bearing3_3 for condition-3
-    training and Bearing3_4--Bearing3_5 for testing.
+    training and Bearing3_2/Bearing3_4/Bearing3_5 for testing.
     """
 
     if group_name not in BEARING_GROUPS:
@@ -103,7 +97,7 @@ def get_joint_train_test_split(
 
     The split preserves the fixed within-condition study population while
     pooling its training bearings into a single optimization problem.  This is
-    the fair comparison split used by the final SCK-CATF experiments.
+    the split used by the final RATK experiments.
     """
 
     unknown = [name for name in group_names if name not in BEARING_GROUPS]

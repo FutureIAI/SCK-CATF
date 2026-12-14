@@ -1,0 +1,17 @@
+{
+  "name": "ratk_backbone",
+  "model_type": "ratk_backbone",
+  "kwargs": {
+    "koopman_dim": 48,
+    "koopman_hidden_dim": 96,
+    "koopman_reconstruction_weight": 1.0,
+    "koopman_prediction_weight": 1.0,
+    "koopman_magnitude_consistency_weight": 1.0,
+    "koopman_linearity_weight": 1.0,
+    "koopman_target_spectral_radius": 0.95,
+    "semigroup_horizons": 3,
+    "semigroup_loss_weight": 0.1,
+    "health_consistency_weight": 0.02,
+    "consensus_decay": 0.5
+  }
+}
